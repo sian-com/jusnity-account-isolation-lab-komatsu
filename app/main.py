@@ -1,9 +1,15 @@
-"""教材用の架空「協業ポータル」（脆弱性のある構成：main ブランチ）。
+"""教材用の架空「協業ポータル」（多層修正済み：solution ブランチ）。
 
 運営会社・販売代理店・招待された外部ゲストが、同じ利用者管理の仕組みに登録される。
 実在するシステム・製品の再現ではなく、公表された構造を一般化した学習用の最小実装。
+
+層1 一覧の公開範囲   : 既定で非公開（自分だけ）。設定が無い・不明な値なら非公開扱い。Guest は常に自分だけ
+層2 招待時の確認手順 : 一覧が非公開の設定であることを確かめてから招待・登録する。設定の点検APIを用意
+層3 検索・部門の範囲 : 検索は同じ会社の User に限定し、返す項目を最小化。部門は所属する部門だけ
+層4 掲載ファイル     : 掲載中のファイルだけ返す。掲載前にメールアドレス・電話番号を検査して拒否
 """
 import hashlib
+import logging
 import os
 import re
 import secrets
@@ -11,7 +17,7 @@ from typing import Optional
 
 import psycopg
 from psycopg.rows import dict_row
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -19,6 +25,17 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE_ID = "jusnity-account-isolation-lab"
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 
+VISIBILITY_KEY = "directory_visibility"
+VISIBILITY_PRIVATE = "self_only"
+VISIBILITY_PUBLIC = "all_members"
+
+# 層4：掲載前に検出する個人情報のパターン（教材の範囲：メールアドレスと国内の電話番号の形）
+PII_PATTERNS = (
+    ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
+    ("phone", re.compile(r"(?<!\d)0\d{1,4}[-‐－]?\d{1,4}[-‐－]?\d{3,4}(?!\d)")),
+)
+
+logger = logging.getLogger("lab_portal")
 app = FastAPI(title="Demo Partner Collaboration Portal", docs_url=None, redoc_url=None, openapi_url=None)
 
 
@@ -31,6 +48,12 @@ class InviteIn(BaseModel):
 class FileIn(BaseModel):
     title: str = Field(min_length=1, max_length=120)
     content: str = Field(min_length=1, max_length=20000)
+
+
+@app.exception_handler(psycopg.Error)
+async def handle_db_error(_request: Request, exc: psycopg.Error):
+    logger.error("database error sqlstate=%s", getattr(exc, "sqlstate", "unknown"))
+    return JSONResponse(status_code=500, content={"detail": "internal_server_error"})
 
 
 def get_conn():
@@ -62,11 +85,25 @@ def authenticate(conn: psycopg.Connection, authorization: Optional[str]) -> dict
     return me
 
 
-def get_setting(conn: psycopg.Connection, key: str, default: str) -> str:
+def read_setting(conn: psycopg.Connection, key: str) -> Optional[str]:
     with conn.cursor() as cur:
         cur.execute("SELECT setting_value FROM portal_settings WHERE setting_key = %s", (key,))
         row = cur.fetchone()
-    return row["setting_value"] if row else default
+    return row["setting_value"] if row else None
+
+
+def effective_visibility(conn: psycopg.Connection) -> str:
+    # 層1：deny by default。明示的に 'all_members' のときだけ公開モード、それ以外（未設定・不明な値）は非公開
+    return VISIBILITY_PUBLIC if read_setting(conn, VISIBILITY_KEY) == VISIBILITY_PUBLIC else VISIBILITY_PRIVATE
+
+
+def config_checks(conn: psycopg.Connection) -> list[dict]:
+    actual = read_setting(conn, VISIBILITY_KEY)
+    return [{"key": VISIBILITY_KEY, "expected": VISIBILITY_PRIVATE, "actual": actual, "ok": actual == VISIBILITY_PRIVATE}]
+
+
+def find_pii(text: str) -> list[str]:
+    return [kind for kind, rx in PII_PATTERNS if rx.search(text)]
 
 
 @app.get("/ready")
@@ -74,7 +111,7 @@ def ready():
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute("SELECT count(*) AS cnt FROM portal_users")
         cnt = cur.fetchone()["cnt"]
-    return {"status": "ok", "service": SERVICE_ID, "variant": "vulnerable-main", "users_registered": cnt}
+    return {"status": "ok", "service": SERVICE_ID, "variant": "hardened-solution", "users_registered": cnt}
 
 
 @app.get("/api/me")
@@ -96,21 +133,20 @@ def me(authorization: Optional[str] = Header(default=None)):
 
 @app.get("/api/directory")
 def directory(authorization: Optional[str] = Header(default=None)):
-    # 層1（設定上の不備）：
-    # ユーザー一覧の公開範囲 directory_visibility が 'all_members' に設定されており、
-    # 設定が無い場合も公開扱い（既定値が公開）になっている。そのため招待された外部ゲスト（Guest）を含む
-    # すべての登録ユーザーが、ほかのユーザーの氏名・メールアドレス・種別・アクセス日時を一覧で取得できる。
     with get_conn() as conn:
         u = authenticate(conn, authorization)
-        visibility = get_setting(conn, "directory_visibility", "all_members")
+        visibility = effective_visibility(conn)
         with conn.cursor() as cur:
-            if visibility == "all_members":
+            if visibility == VISIBILITY_PUBLIC and u["user_type"] == "User":
+                # 運用者が明示的に公開へ切り替えた場合でも、同じ会社の User の氏名と種別だけに限る
                 cur.execute(
                     """
-                    SELECT u.user_id, u.display_name, u.email, u.user_type, t.tenant_name, u.last_access_at
-                    FROM portal_users u JOIN lab_tenants t ON t.tenant_id = u.tenant_id
-                    ORDER BY u.user_id
-                    """
+                    SELECT user_id, display_name, user_type
+                    FROM portal_users
+                    WHERE tenant_id = %s AND user_type = 'User'
+                    ORDER BY user_id
+                    """,
+                    (u["tenant_id"],),
                 )
             else:
                 cur.execute(
@@ -125,15 +161,27 @@ def directory(authorization: Optional[str] = Header(default=None)):
     return {"visibility": visibility, "count": len(rows), "users": rows}
 
 
-@app.post("/api/invitations", status_code=201)
-def invite(body: InviteIn, authorization: Optional[str] = Header(default=None)):
-    # 層2（運用の不備）：
-    # 外部ユーザーを招待・登録する前に、ユーザー一覧が非公開の設定になっているかを確かめる手順がない。
-    # 一覧が公開の設定のままでも招待が通り、招待されたゲストはすぐに全員の一覧を見られる。
+@app.get("/api/ops/config-check")
+def config_check(authorization: Optional[str] = Header(default=None)):
+    # 層2：設定の点検（定期実行や招待前の確認に使う）。管理者だけが実行できる
     with get_conn() as conn:
         u = authenticate(conn, authorization)
         if not u["is_admin"]:
             raise HTTPException(status_code=403, detail="admin_required")
+        checks = config_checks(conn)
+    return {"compliant": all(c["ok"] for c in checks), "checks": checks}
+
+
+@app.post("/api/invitations", status_code=201)
+def invite(body: InviteIn, authorization: Optional[str] = Header(default=None)):
+    with get_conn() as conn:
+        u = authenticate(conn, authorization)
+        if not u["is_admin"]:
+            raise HTTPException(status_code=403, detail="admin_required")
+        # 層2：招待・登録の前に、ユーザー一覧が非公開の設定になっていることを確かめる（未設定も不可）
+        if not all(c["ok"] for c in config_checks(conn)):
+            logger.warning("invitation blocked: directory visibility is not private")
+            raise HTTPException(status_code=409, detail="directory_visibility_not_private")
         email = body.email.strip().lower()
         if not EMAIL_RE.match(email):
             raise HTTPException(status_code=422, detail="invalid_email")
@@ -160,24 +208,23 @@ def invite(body: InviteIn, authorization: Optional[str] = Header(default=None)):
 
 @app.get("/api/users/search")
 def search_users(q: str = "", authorization: Optional[str] = Header(default=None)):
-    # 層3（コードの不備・その1）：
-    # 申請・承認や権限付与申請の宛先を探す検索が、呼び出したユーザーの所属会社で絞り込まれていない。
-    # 他社に所属するユーザーやゲストまで、メールアドレスやアクセス日時と一緒に返している。
+    # 層3：宛先検索は同じ会社の User だけ。返すのは宛先指定に必要な ID と氏名だけ（メール・アクセス日時は返さない）
     if len(q) > 64:
         raise HTTPException(status_code=422, detail="query_too_long")
     with get_conn() as conn:
-        authenticate(conn, authorization)
-        like = f"%{q}%"
+        u = authenticate(conn, authorization)
+        if u["user_type"] != "User":
+            raise HTTPException(status_code=403, detail="forbidden")
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT u.user_id, u.display_name, u.email, u.user_type, t.tenant_name, u.last_access_at
-                FROM portal_users u JOIN lab_tenants t ON t.tenant_id = u.tenant_id
-                WHERE u.display_name ILIKE %s OR u.email ILIKE %s
-                ORDER BY u.user_id
-                LIMIT 50
+                SELECT user_id, display_name
+                FROM portal_users
+                WHERE tenant_id = %s AND user_type = 'User' AND display_name ILIKE %s
+                ORDER BY user_id
+                LIMIT 20
                 """,
-                (like, like),
+                (u["tenant_id"], f"%{q}%"),
             )
             rows = cur.fetchall()
     return {"count": len(rows), "results": rows}
@@ -202,26 +249,25 @@ def my_departments(authorization: Optional[str] = Header(default=None)):
 
 @app.get("/api/departments/{dept_id}/contacts")
 def dept_contacts(dept_id: int, authorization: Optional[str] = Header(default=None)):
-    # 層3（コードの不備・その2）：
-    # 担当部門を切り替える機能で、切り替え先の部門に自分が所属しているかを確認していない。
-    # 部門IDを変えるだけで、他部門・他社の担当者の氏名・メールアドレス・電話番号が見える。
+    # 層3：切り替え先の部門に自分が所属しているときだけ返す。存在しない部門も同じ 403 にして列挙を防ぐ
     with get_conn() as conn:
-        authenticate(conn, authorization)
+        u = authenticate(conn, authorization)
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT d.dept_id, d.dept_name, t.tenant_name
-                FROM lab_departments d JOIN lab_tenants t ON t.tenant_id = d.tenant_id
-                WHERE d.dept_id = %s
+                SELECT d.dept_id, d.dept_name
+                FROM lab_departments d
+                JOIN dept_members m ON m.dept_id = d.dept_id AND m.user_id = %s
+                WHERE d.dept_id = %s AND d.tenant_id = %s
                 """,
-                (dept_id,),
+                (u["user_id"], dept_id, u["tenant_id"]),
             )
             dept = cur.fetchone()
             if not dept:
-                raise HTTPException(status_code=404, detail="department_not_found")
+                raise HTTPException(status_code=403, detail="forbidden_or_not_member")
             cur.execute(
                 """
-                SELECT u.display_name, u.email, m.role_label, m.contact_phone
+                SELECT u.display_name, m.role_label, m.contact_phone
                 FROM dept_members m JOIN portal_users u ON u.user_id = m.user_id
                 WHERE m.dept_id = %s ORDER BY u.user_id
                 """,
@@ -243,12 +289,14 @@ def list_files(authorization: Optional[str] = Header(default=None)):
 
 @app.get("/api/files/{file_id}")
 def get_file(file_id: int, authorization: Optional[str] = Header(default=None)):
-    # 層4（構成・運用の不備・その1）：
-    # 掲載中かどうか（is_published）を確認せずに中身を返す。利用者一覧のエクスポートも掲載されたまま。
+    # 層4：掲載中のファイルだけを返す。非表示・存在しないファイルは同じ 404
     with get_conn() as conn:
         authenticate(conn, authorization)
         with conn.cursor() as cur:
-            cur.execute("SELECT file_id, title, content FROM portal_files WHERE file_id = %s", (file_id,))
+            cur.execute(
+                "SELECT file_id, title, content FROM portal_files WHERE file_id = %s AND is_published",
+                (file_id,),
+            )
             row = cur.fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="file_not_found")
@@ -257,10 +305,14 @@ def get_file(file_id: int, authorization: Optional[str] = Header(default=None)):
 
 @app.post("/api/files", status_code=201)
 def publish_file(body: FileIn, authorization: Optional[str] = Header(default=None)):
-    # 層4（構成・運用の不備・その2）：
-    # 掲載する前に、ファイルにメールアドレスや電話番号などの個人情報が含まれていないかを確かめていない。
     with get_conn() as conn:
         u = authenticate(conn, authorization)
+        if u["user_type"] != "User":
+            raise HTTPException(status_code=403, detail="forbidden")
+        # 層4：掲載前の個人情報チェック。題と本文のどちらかに見つかれば掲載しない（検出した種類だけ返す）
+        found = sorted(set(find_pii(body.title) + find_pii(body.content)))
+        if found:
+            raise HTTPException(status_code=422, detail={"error": "personal_data_detected", "kinds": found})
         with conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO portal_files (title, content, is_published, uploaded_by) VALUES (%s, %s, TRUE, %s) RETURNING file_id",

@@ -1,4 +1,5 @@
--- 教材用の架空データベース初期化スクリプト（実在の人物・企業・認証情報は一切含まない）
+-- 教材用の架空データベース初期化スクリプト（solution：一覧は既定で非公開・利用者一覧ファイルは非表示）
+-- 実在の人物・企業・認証情報は一切含まない
 -- 架空の「協業ポータル」：運営会社・販売代理店・招待された外部ゲストが同じ利用者管理の仕組みに登録される
 
 CREATE ROLE lab_app WITH LOGIN PASSWORD 'lab_app_demo_pass' NOSUPERUSER NOCREATEDB NOCREATEROLE;
@@ -42,15 +43,19 @@ INSERT INTO portal_users (user_id, tenant_id, display_name, email, user_type, is
 
 SELECT setval('portal_users_user_id_seq', 100);
 
--- ユーザー一覧の公開範囲などの設定（設定上の不備：一覧が登録ユーザー全員に公開される値になっている）
+-- ユーザー一覧の公開範囲などの設定
 CREATE TABLE portal_settings (
     setting_key TEXT PRIMARY KEY,
     setting_value TEXT NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT directory_visibility_values CHECK (
+        setting_key <> 'directory_visibility' OR setting_value IN ('self_only', 'all_members')
+    )
 );
 
+-- 層1：ユーザー一覧は原則非公開（自分の情報だけ）。アプリ側も設定が無いときは非公開として扱う
 INSERT INTO portal_settings (setting_key, setting_value) VALUES
-    ('directory_visibility', 'all_members');
+    ('directory_visibility', 'self_only');
 
 CREATE TABLE lab_departments (
     dept_id INTEGER PRIMARY KEY,
@@ -84,7 +89,7 @@ INSERT INTO dept_members (dept_id, user_id, role_label, contact_phone) VALUES
     (23, 5, '管理担当', '090-0000-0015'),
     (31, 6, '営業担当', '090-0000-0016');
 
--- ポータルに掲載されるファイル（架空）。利用者一覧のエクスポートが掲載されたままになっている
+-- ポータルに掲載されるファイル（架空）。層4：利用者一覧のエクスポートは非表示（is_published = FALSE）
 CREATE TABLE portal_files (
     file_id SERIAL PRIMARY KEY,
     title TEXT NOT NULL,
@@ -107,7 +112,7 @@ INSERT INTO portal_files (file_id, title, content, is_published, uploaded_by) VA
 田中 誠,makoto.tanaka@example.invalid,Guest,架空協力会社C,
 伊藤 美咲,misaki.ito@example.invalid,Guest,架空協力会社C,
 ',
-     TRUE, 1),
+     FALSE, 1),
     (3, '品質報告の記入例', '【記入例】製品番号・不具合の症状・発生日を記入してください。担当者の連絡先は記入しないでください。', TRUE, 2);
 
 SELECT setval('portal_files_file_id_seq', 100);
