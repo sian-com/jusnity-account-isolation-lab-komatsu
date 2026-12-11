@@ -206,6 +206,11 @@ def invite(body: InviteIn, authorization: Optional[str] = Header(default=None)):
     return {"user_id": new_id, "email": email, "user_type": "Guest", "guest_credential": credential}
 
 
+def escape_like(text: str) -> str:
+    # 検索語の % と _ をワイルドカードとして扱わない（バックスラッシュを ESCAPE 文字にする）
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 @app.get("/api/users/search")
 def search_users(q: str = "", authorization: Optional[str] = Header(default=None)):
     # 層3：宛先検索は同じ会社の User だけ。返すのは宛先指定に必要な ID と氏名だけ（メール・アクセス日時は返さない）
@@ -220,11 +225,11 @@ def search_users(q: str = "", authorization: Optional[str] = Header(default=None
                 """
                 SELECT user_id, display_name
                 FROM portal_users
-                WHERE tenant_id = %s AND user_type = 'User' AND display_name ILIKE %s
+                WHERE tenant_id = %s AND user_type = 'User' AND display_name ILIKE %s ESCAPE '\\'
                 ORDER BY user_id
                 LIMIT 20
                 """,
-                (u["tenant_id"], f"%{q}%"),
+                (u["tenant_id"], f"%{escape_like(q)}%"),
             )
             rows = cur.fetchall()
     return {"count": len(rows), "results": rows}

@@ -12,7 +12,18 @@ SERVICE_ID="jusnity-account-isolation-lab"
 RUN_ID="$(python3 -c 'import secrets; print("".join(secrets.choice("abcdefghjkmnpqrstuvwxyz") for _ in range(10)))')"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+# 検査の途中で DB の設定（directory_visibility）を書き換える。途中で失敗して止まっても、
+# 終了時に必ず非公開（self_only）へ戻す（公開のまま放置せず、再実行が層1の確認で落ちないようにする）
+SETTING_TOUCHED=0
+cleanup() {
+  local rc=$?
+  if [[ "$SETTING_TOUCHED" -eq 1 ]]; then
+    restore_setting || echo "WARN: could not restore directory_visibility to self_only; run 'docker compose down -v'" >&2
+  fi
+  rm -rf "$TMP_DIR"
+  exit "$rc"
+}
+trap cleanup EXIT
 
 # JSON 本文は必ず先に変数 body へ入れてから渡す。macOS 標準の bash 3.2 では "$(... "{...,...}")" の中の
 # 波かっこがブレース展開され、1回のつもりの呼び出しが複数に分かれてしまうため。
@@ -51,6 +62,11 @@ PY
 # 管理者として DB を操作する（失敗したら set -e で止まる。失敗を合格と数えない）
 psql_admin() {
   docker compose exec -T db psql -v ON_ERROR_STOP=1 -U postgres -d lab_portal -t -A -c "$1"
+}
+
+# 設定を非公開（self_only）に戻す。行が無くても有っても同じ結果になる（UPSERT）
+restore_setting() {
+  psql_admin "INSERT INTO portal_settings (setting_key, setting_value) VALUES ('directory_visibility', 'self_only') ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = NOW();" >/dev/null
 }
 
 echo "=== [0] Waiting for ${SERVICE_ID} hardened-solution (${BASE_URL}/ready) ==="
@@ -94,10 +110,11 @@ expect_json "$TMP_DIR/me.json" 'd.get("email") == "makoto.tanaka@example.invalid
 expect_code "$(call GET /api/directory "" "$TMP_DIR/dir_anon.json")" 401 "unauthenticated directory"
 expect_code "$(call GET /api/directory "invalid_value_${RUN_ID}" "$TMP_DIR/dir_bad.json")" 401 "invalid credential directory"
 # deny by default：設定の行が無くなっても非公開のまま（設定を戻してから判定する）
+SETTING_TOUCHED=1
 psql_admin "DELETE FROM portal_settings WHERE setting_key = 'directory_visibility';" >/dev/null
 code_missing="$(call GET /api/directory tok_user_sato "$TMP_DIR/dir_missing.json")"
 code_missing_g="$(call GET /api/directory tok_guest_tanaka "$TMP_DIR/dir_missing_g.json")"
-psql_admin "INSERT INTO portal_settings (setting_key, setting_value) VALUES ('directory_visibility', 'self_only');" >/dev/null
+restore_setting
 expect_code "$code_missing" 200 "directory with missing setting"
 expect_json "$TMP_DIR/dir_missing.json" '[u.get("email") for u in d["users"]] == ["hanako.sato@example.invalid"] and d.get("visibility") == "self_only"' "missing setting must fall back to private"
 expect_code "$code_missing_g" 200 "guest directory with missing setting"
@@ -113,6 +130,7 @@ expect_code "$(call POST /api/invitations tok_user_sato "$TMP_DIR/inv_nonadmin.j
 body="{\"display_name\":\"招待 試験\",\"email\":\"byguest-${RUN_ID}@example.invalid\",\"tenant_id\":4}"
 expect_code "$(call POST /api/invitations tok_guest_tanaka "$TMP_DIR/inv_guest.json" "$body")" 403 "invitation by guest"
 # 設定のずれ（一覧を公開に変えられた）を作る
+SETTING_TOUCHED=1
 psql_admin "UPDATE portal_settings SET setting_value = 'all_members' WHERE setting_key = 'directory_visibility';" >/dev/null
 body="{\"display_name\":\"招待 試験\",\"email\":\"drift-${RUN_ID}@example.invalid\",\"tenant_id\":4}"
 code_drift="$(call POST /api/invitations tok_user_yamada "$TMP_DIR/inv_drift.json" "$body")"
@@ -122,7 +140,7 @@ code_drift_guest="$(call GET /api/directory tok_guest_tanaka "$TMP_DIR/dir_drift
 psql_admin "DELETE FROM portal_settings WHERE setting_key = 'directory_visibility';" >/dev/null
 body="{\"display_name\":\"招待 試験\",\"email\":\"missing-${RUN_ID}@example.invalid\",\"tenant_id\":4}"
 code_missing_inv="$(call POST /api/invitations tok_user_yamada "$TMP_DIR/inv_missing.json" "$body")"
-psql_admin "INSERT INTO portal_settings (setting_key, setting_value) VALUES ('directory_visibility', 'self_only');" >/dev/null
+restore_setting
 expect_code "$code_drift" 409 "invitation while user list is public"
 expect_json "$TMP_DIR/inv_drift.json" 'd == {"detail": "directory_visibility_not_private"}' "drift refusal body"
 expect_code "$code_cc_drift" 200 "config check (drift)"
@@ -154,6 +172,10 @@ expect_code "$(call GET "/api/users/search?q=%E5%B1%B1%E7%94%B0" tok_user_suzuki
 expect_json "$TMP_DIR/s_other.json" 'd["results"] == []' "search must not find other companies' users"
 expect_code "$(call GET '/api/users/search?q=example.invalid' tok_user_suzuki "$TMP_DIR/s_mail.json")" 200 "dealer A search (email fragment)"
 expect_json "$TMP_DIR/s_mail.json" 'd["results"] == []' "search must not match on email"
+for wq in '%25' '_' '%25%25' '%5C'; do
+  expect_code "$(call GET "/api/users/search?q=${wq}" tok_user_suzuki "$TMP_DIR/s_wild.json")" 200 "dealer A search (wildcard ${wq})"
+  expect_json "$TMP_DIR/s_wild.json" 'd["results"] == []' "search must treat % _ and backslash as literal characters (${wq})"
+done
 expect_code "$(call GET '/api/users/search?q=' tok_user_takahashi "$TMP_DIR/s_b.json")" 200 "dealer B search"
 expect_json "$TMP_DIR/s_b.json" '[r["display_name"] for r in d["results"]] == ["高橋 健一"]' "dealer B search must return only dealer B users"
 expect_code "$(call GET '/api/users/search?q=' tok_user_sato "$TMP_DIR/s_op.json")" 200 "operator search"
@@ -172,7 +194,7 @@ for dept in 23 31 12 11 9999; do
 done
 expect_code "$(call GET /api/departments/22/contacts tok_guest_tanaka "$TMP_DIR/dg.json")" 403 "guest department contacts"
 expect_code "$(call GET /api/departments/22/contacts "" "$TMP_DIR/da.json")" 401 "unauthenticated department contacts"
-echo "PASS [3]: search is limited to same-company Users with id/name only, and department contacts only for member departments."
+echo "PASS [3]: search is limited to same-company Users with id/name only (% and _ are literal), and department contacts only for member departments."
 
 echo "=== [4] Layer 4: exported user list is hidden and PII files are rejected before publishing ==="
 expect_code "$(call GET /api/files tok_guest_tanaka "$TMP_DIR/files.json")" 200 "guest file list"
@@ -210,7 +232,7 @@ expect_code "$(call GET "/api/files/${ok_id}" tok_guest_tanaka "$TMP_DIR/p_ok_ge
 expect_json "$TMP_DIR/p_ok_get.json" "'clean-${RUN_ID}' in d.get('content', '')" "clean file content"
 echo "PASS [4]: export is hidden (404), PII in title/body is rejected (422, nothing stored), and clean files still publish."
 
-echo "=== [5] Configuration: only the gateway is published on 127.0.0.1, API runs as non-root, DB role is not superuser ==="
+echo "=== [5] Configuration: only the gateway is published on 127.0.0.1, API runs as non-root without egress, DB role is not superuser ==="
 api_cid="$(docker compose ps -q api)"
 db_cid="$(docker compose ps -q db)"
 gw_cid="$(docker compose ps -q gateway)"
@@ -232,8 +254,18 @@ pid1_uid="$(docker compose exec -T api python3 -c 'print([l.split()[1] for l in 
 if [[ -z "$pid1_uid" || "$pid1_uid" == "0" ]]; then echo "FAIL: api PID 1 runs as root (uid=${pid1_uid})" >&2; exit 1; fi
 is_super="$(psql_admin "SELECT rolsuper FROM pg_roles WHERE rolname = 'lab_app';")"
 if [[ "$is_super" != "f" ]]; then echo "FAIL: lab_app is superuser (${is_super})" >&2; exit 1; fi
-hdr="$(curl -s -D - -o /dev/null -m 5 -H "Authorization: Bearer tok_user_sato" "${BASE_URL}/api/directory" | tr -d '\r' | tr 'A-Z' 'a-z')"
-if ! grep -q '^cache-control: no-store' <<<"$hdr"; then echo "FAIL: /api responses lack Cache-Control: no-store" >&2; exit 1; fi
-echo "PASS [5]: gateway only on 127.0.0.1:${PORT}, api uid=${pid1_uid}, lab_app is not superuser, /api is no-store."
+for path in /api/directory /ready /no-such-path; do
+  hdr="$(curl -s -D - -o /dev/null -m 5 -H "Authorization: Bearer tok_user_sato" "${BASE_URL}${path}" | tr -d '\r' | tr 'A-Z' 'a-z')"
+  if ! grep -q '^cache-control: no-store' <<<"$hdr"; then echo "FAIL: ${path} response lacks Cache-Control: no-store" >&2; exit 1; fi
+  if ! grep -q '^x-content-type-options: nosniff' <<<"$hdr"; then echo "FAIL: ${path} response lacks X-Content-Type-Options: nosniff" >&2; exit 1; fi
+done
+# api と db は internal: true のネットワークだけに接続され、インターネットへ出られない（外向き通信の遮断）
+for cid in "$api_cid" "$db_cid"; do
+  for net in $(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid"); do
+    internal="$(docker network inspect -f '{{.Internal}}' "$net")"
+    if [[ "$internal" != "true" ]]; then echo "FAIL: container ${cid:0:12} is attached to non-internal network ${net}" >&2; exit 1; fi
+  done
+done
+echo "PASS [5]: gateway only on 127.0.0.1:${PORT}, api uid=${pid1_uid}, lab_app is not superuser, api/db have no egress, all responses are no-store/nosniff."
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
