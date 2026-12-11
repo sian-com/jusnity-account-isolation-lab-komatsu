@@ -71,12 +71,9 @@ def authenticate(conn: psycopg.Connection, authorization: Optional[str]) -> dict
     if not presented or len(presented) > 128:
         raise HTTPException(status_code=401, detail="authentication_required")
     with conn.cursor() as cur:
+        # ログイン用の値の SHA-256 は認証専用の関数だけが参照する（lab_app は token_sha256 列を読めない）
         cur.execute(
-            """
-            SELECT u.user_id, u.tenant_id, u.display_name, u.email, u.user_type, u.is_admin, t.tenant_name
-            FROM portal_users u JOIN lab_tenants t ON t.tenant_id = u.tenant_id
-            WHERE u.token_sha256 = %s
-            """,
+            "SELECT user_id, tenant_id, display_name, email, user_type, is_admin, tenant_name FROM lab_authenticate(%s)",
             (digest(presented),),
         )
         me = cur.fetchone()

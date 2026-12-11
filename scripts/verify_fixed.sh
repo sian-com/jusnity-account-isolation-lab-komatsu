@@ -232,7 +232,7 @@ expect_code "$(call GET "/api/files/${ok_id}" tok_guest_tanaka "$TMP_DIR/p_ok_ge
 expect_json "$TMP_DIR/p_ok_get.json" "'clean-${RUN_ID}' in d.get('content', '')" "clean file content"
 echo "PASS [4]: export is hidden (404), PII in title/body is rejected (422, nothing stored), and clean files still publish."
 
-echo "=== [5] Configuration: only the gateway is published on 127.0.0.1, API runs as non-root without egress, DB role is not superuser ==="
+echo "=== [5] Configuration: only the gateway is published on 127.0.0.1, API runs as non-root without egress, DB role is not superuser and has column-level least privilege ==="
 api_cid="$(docker compose ps -q api)"
 db_cid="$(docker compose ps -q db)"
 gw_cid="$(docker compose ps -q gateway)"
@@ -254,6 +254,12 @@ pid1_uid="$(docker compose exec -T api python3 -c 'print([l.split()[1] for l in 
 if [[ -z "$pid1_uid" || "$pid1_uid" == "0" ]]; then echo "FAIL: api PID 1 runs as root (uid=${pid1_uid})" >&2; exit 1; fi
 is_super="$(psql_admin "SELECT rolsuper FROM pg_roles WHERE rolname = 'lab_app';")"
 if [[ "$is_super" != "f" ]]; then echo "FAIL: lab_app is superuser (${is_super})" >&2; exit 1; fi
+# 列単位の最小権限：lab_app はログイン用の値の SHA-256 を読めず、is_admin を書けず、UPDATE/DELETE も持たない
+privs="$(psql_admin "SELECT concat_ws(',', has_column_privilege('lab_app', 'portal_users', 'token_sha256', 'SELECT'), has_column_privilege('lab_app', 'portal_users', 'is_admin', 'INSERT'), has_column_privilege('lab_app', 'portal_users', 'last_access_at', 'INSERT'), has_table_privilege('lab_app', 'portal_users', 'UPDATE'), has_table_privilege('lab_app', 'portal_users', 'DELETE'), has_table_privilege('lab_app', 'portal_settings', 'UPDATE'), has_column_privilege('lab_app', 'portal_users', 'email', 'SELECT'), has_function_privilege('lab_app', 'lab_authenticate(text)', 'EXECUTE'));")"
+if [[ "$privs" != "f,f,f,f,f,f,t,t" ]]; then echo "FAIL: lab_app privileges are not least-privilege (${privs})" >&2; exit 1; fi
+if psql_admin "SET ROLE lab_app; SELECT token_sha256 FROM portal_users LIMIT 1;" >/dev/null 2>&1; then
+  echo "FAIL: lab_app can read token_sha256" >&2; exit 1
+fi
 for path in /api/directory /ready /no-such-path; do
   hdr="$(curl -s -D - -o /dev/null -m 5 -H "Authorization: Bearer tok_user_sato" "${BASE_URL}${path}" | tr -d '\r' | tr 'A-Z' 'a-z')"
   if ! grep -q '^cache-control: no-store' <<<"$hdr"; then echo "FAIL: ${path} response lacks Cache-Control: no-store" >&2; exit 1; fi
@@ -266,6 +272,6 @@ for cid in "$api_cid" "$db_cid"; do
     if [[ "$internal" != "true" ]]; then echo "FAIL: container ${cid:0:12} is attached to non-internal network ${net}" >&2; exit 1; fi
   done
 done
-echo "PASS [5]: gateway only on 127.0.0.1:${PORT}, api uid=${pid1_uid}, lab_app is not superuser, api/db have no egress, all responses are no-store/nosniff."
+echo "PASS [5]: gateway only on 127.0.0.1:${PORT}, api uid=${pid1_uid}, lab_app is not superuser and cannot read token hashes or write is_admin, api/db have no egress, all responses are no-store/nosniff."
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"

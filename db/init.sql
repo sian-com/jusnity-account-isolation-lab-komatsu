@@ -117,6 +117,24 @@ INSERT INTO portal_files (file_id, title, content, is_published, uploaded_by) VA
 
 SELECT setval('portal_files_file_id_seq', 100);
 
+-- 認証専用の関数：ログイン用の値の SHA-256（token_sha256）はこの関数だけが参照する。
+-- アプリ用ロール lab_app には token_sha256 列の SELECT 権限を与えない（列単位の最小権限）
+CREATE FUNCTION lab_authenticate(p_digest TEXT)
+RETURNS TABLE (user_id INTEGER, tenant_id INTEGER, display_name TEXT, email TEXT, user_type TEXT, is_admin BOOLEAN, tenant_name TEXT)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+    SELECT u.user_id, u.tenant_id, u.display_name, u.email, u.user_type, u.is_admin, t.tenant_name
+    FROM portal_users u JOIN lab_tenants t ON t.tenant_id = u.tenant_id
+    WHERE u.token_sha256 = p_digest
+$$;
+REVOKE ALL ON FUNCTION lab_authenticate(TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION lab_authenticate(TEXT) TO lab_app;
+
+-- 列単位の最小権限：読むのはアプリが使う列だけ、書くのは招待・掲載に必要な列だけ（is_admin・last_access_at は書けない）
 GRANT SELECT ON lab_tenants, lab_departments, dept_members, portal_settings TO lab_app;
-GRANT SELECT, INSERT ON portal_users, portal_files TO lab_app;
+GRANT SELECT (user_id, tenant_id, display_name, email, user_type, is_admin, last_access_at) ON portal_users TO lab_app;
+GRANT INSERT (tenant_id, display_name, email, user_type, token_sha256) ON portal_users TO lab_app;
+GRANT SELECT (file_id, title, content, is_published, uploaded_at) ON portal_files TO lab_app;
+GRANT INSERT (title, content, is_published, uploaded_by) ON portal_files TO lab_app;
 GRANT USAGE ON SEQUENCE portal_users_user_id_seq, portal_files_file_id_seq TO lab_app;
