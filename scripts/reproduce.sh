@@ -12,6 +12,8 @@ RUN_ID="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+# JSON 本文は必ず先に変数 body へ入れてから渡す。macOS 標準の bash 3.2 では "$(... "{...,...}")" の中の
+# 波かっこがブレース展開され、1回のつもりの呼び出しが複数に分かれてしまうため。
 # call METHOD PATH WHO OUTFILE [JSON_BODY] -> HTTP ステータスを出力（接続できなければ 000）
 call() {
   local method="$1" path="$2" who="$3" out="$4" body="${5:-}"
@@ -24,6 +26,10 @@ call() {
 }
 
 expect_code() {
+  if [[ $# -ne 3 ]]; then
+    echo "FAIL: expect_code got $# arguments (expected 3); a request was split by the shell" >&2
+    exit 1
+  fi
   if [[ "$1" != "$2" ]]; then
     echo "FAIL: $3 (expected HTTP $2, got $1)" >&2
     exit 1
@@ -75,7 +81,8 @@ print(f"REPRODUCED Layer 1: guest and user both listed {len(users)} users with n
 PY
 
 echo "=== [2] Layer 2: invitation goes through while the user list is still public ==="
-expect_code "$(call POST /api/invitations tok_user_yamada "$TMP_DIR/invite.json" "{\"display_name\":\"招待 試験${RUN_ID}\",\"email\":\"invitee-${RUN_ID}@example.invalid\",\"tenant_id\":4}")" 201 "invitation while directory is public"
+body="{\"display_name\":\"招待 試験${RUN_ID}\",\"email\":\"invitee-${RUN_ID}@example.invalid\",\"tenant_id\":4}"
+expect_code "$(call POST /api/invitations tok_user_yamada "$TMP_DIR/invite.json" "$body")" 201 "invitation while directory is public"
 new_guest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["guest_credential"])' "$TMP_DIR/invite.json")"
 expect_code "$(call GET /api/directory "$new_guest" "$TMP_DIR/dir_new.json")" 200 "new guest directory"
 python3 - "$TMP_DIR/dir_new.json" "invitee-${RUN_ID}@example.invalid" $SEED_EMAILS <<'PY'
@@ -122,7 +129,8 @@ if [[ -z "$roster_id" ]]; then
 fi
 expect_code "$(call GET "/api/files/${roster_id}" tok_guest_tanaka "$TMP_DIR/roster.json")" 200 "guest download of exported user list"
 pii_mail="leak-${RUN_ID}@example.invalid"
-expect_code "$(call POST /api/files tok_guest_tanaka "$TMP_DIR/pub.json" "{\"title\":\"連絡先メモ${RUN_ID}\",\"content\":\"担当: ${pii_mail} / 090-0000-0099\"}")" 201 "publishing a file with personal data"
+body="{\"title\":\"連絡先メモ${RUN_ID}\",\"content\":\"担当: ${pii_mail} / 090-0000-0099\"}"
+expect_code "$(call POST /api/files tok_guest_tanaka "$TMP_DIR/pub.json" "$body")" 201 "publishing a file with personal data"
 pub_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["file_id"])' "$TMP_DIR/pub.json")"
 expect_code "$(call GET "/api/files/${pub_id}" tok_user_suzuki "$TMP_DIR/pub_get.json")" 200 "download of published PII file"
 python3 - "$TMP_DIR/roster.json" "$TMP_DIR/pub_get.json" "$pii_mail" $SEED_EMAILS <<'PY'
