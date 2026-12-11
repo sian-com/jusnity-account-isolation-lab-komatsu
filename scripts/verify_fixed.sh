@@ -14,6 +14,8 @@ RUN_ID="$(python3 -c 'import secrets; print("".join(secrets.choice("abcdefghjkmn
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+# JSON 本文は必ず先に変数 body へ入れてから渡す。macOS 標準の bash 3.2 では "$(... "{...,...}")" の中の
+# 波かっこがブレース展開され、1回のつもりの呼び出しが複数に分かれてしまうため。
 # call METHOD PATH WHO OUTFILE [JSON_BODY] -> HTTP ステータスを出力（接続できなければ 000）
 call() {
   local method="$1" path="$2" who="$3" out="$4" body="${5:-}"
@@ -26,6 +28,10 @@ call() {
 }
 
 expect_code() {
+  if [[ $# -ne 3 ]]; then
+    echo "FAIL: expect_code got $# arguments (expected 3); a request was split by the shell" >&2
+    exit 1
+  fi
   if [[ "$1" != "$2" ]]; then
     echo "FAIL: $3 (expected HTTP $2, got $1)" >&2
     exit 1
@@ -102,16 +108,20 @@ echo "=== [2] Layer 2: invitation is refused unless the user list is configured 
 expect_code "$(call GET /api/ops/config-check tok_user_yamada "$TMP_DIR/cc_ok.json")" 200 "config check (compliant)"
 expect_json "$TMP_DIR/cc_ok.json" 'd.get("compliant") is True' "config check must be compliant on the private setting"
 expect_code "$(call GET /api/ops/config-check tok_user_sato "$TMP_DIR/cc_forbidden.json")" 403 "config check by non-admin"
-expect_code "$(call POST /api/invitations tok_user_sato "$TMP_DIR/inv_nonadmin.json" "{\"display_name\":\"招待 試験\",\"email\":\"nonadmin-${RUN_ID}@example.invalid\",\"tenant_id\":4}")" 403 "invitation by non-admin"
-expect_code "$(call POST /api/invitations tok_guest_tanaka "$TMP_DIR/inv_guest.json" "{\"display_name\":\"招待 試験\",\"email\":\"byguest-${RUN_ID}@example.invalid\",\"tenant_id\":4}")" 403 "invitation by guest"
+body="{\"display_name\":\"招待 試験\",\"email\":\"nonadmin-${RUN_ID}@example.invalid\",\"tenant_id\":4}"
+expect_code "$(call POST /api/invitations tok_user_sato "$TMP_DIR/inv_nonadmin.json" "$body")" 403 "invitation by non-admin"
+body="{\"display_name\":\"招待 試験\",\"email\":\"byguest-${RUN_ID}@example.invalid\",\"tenant_id\":4}"
+expect_code "$(call POST /api/invitations tok_guest_tanaka "$TMP_DIR/inv_guest.json" "$body")" 403 "invitation by guest"
 # 設定のずれ（一覧を公開に変えられた）を作る
 psql_admin "UPDATE portal_settings SET setting_value = 'all_members' WHERE setting_key = 'directory_visibility';" >/dev/null
-code_drift="$(call POST /api/invitations tok_user_yamada "$TMP_DIR/inv_drift.json" "{\"display_name\":\"招待 試験\",\"email\":\"drift-${RUN_ID}@example.invalid\",\"tenant_id\":4}")"
+body="{\"display_name\":\"招待 試験\",\"email\":\"drift-${RUN_ID}@example.invalid\",\"tenant_id\":4}"
+code_drift="$(call POST /api/invitations tok_user_yamada "$TMP_DIR/inv_drift.json" "$body")"
 code_cc_drift="$(call GET /api/ops/config-check tok_user_yamada "$TMP_DIR/cc_drift.json")"
 code_drift_guest="$(call GET /api/directory tok_guest_tanaka "$TMP_DIR/dir_drift_guest.json")"
 # 設定が無い状態も招待を止める
 psql_admin "DELETE FROM portal_settings WHERE setting_key = 'directory_visibility';" >/dev/null
-code_missing_inv="$(call POST /api/invitations tok_user_yamada "$TMP_DIR/inv_missing.json" "{\"display_name\":\"招待 試験\",\"email\":\"missing-${RUN_ID}@example.invalid\",\"tenant_id\":4}")"
+body="{\"display_name\":\"招待 試験\",\"email\":\"missing-${RUN_ID}@example.invalid\",\"tenant_id\":4}"
+code_missing_inv="$(call POST /api/invitations tok_user_yamada "$TMP_DIR/inv_missing.json" "$body")"
 psql_admin "INSERT INTO portal_settings (setting_key, setting_value) VALUES ('directory_visibility', 'self_only');" >/dev/null
 expect_code "$code_drift" 409 "invitation while user list is public"
 expect_json "$TMP_DIR/inv_drift.json" 'd == {"detail": "directory_visibility_not_private"}' "drift refusal body"
@@ -125,7 +135,8 @@ for who in drift missing nonadmin byguest; do
   if [[ "$cnt" != "0" ]]; then echo "FAIL: refused invitation (${who}) still registered a user (count=${cnt})" >&2; exit 1; fi
 done
 # 正常系：非公開に戻せば招待でき、招待されたゲストは自分だけを見る
-expect_code "$(call POST /api/invitations tok_user_yamada "$TMP_DIR/inv_ok.json" "{\"display_name\":\"招待 試験\",\"email\":\"ok-${RUN_ID}@example.invalid\",\"tenant_id\":4}")" 201 "invitation on private setting"
+body="{\"display_name\":\"招待 試験\",\"email\":\"ok-${RUN_ID}@example.invalid\",\"tenant_id\":4}"
+expect_code "$(call POST /api/invitations tok_user_yamada "$TMP_DIR/inv_ok.json" "$body")" 201 "invitation on private setting"
 cnt_ok="$(psql_admin "SELECT count(*) FROM portal_users WHERE email = 'ok-${RUN_ID}@example.invalid' AND user_type = 'Guest';")"
 if [[ "$cnt_ok" != "1" ]]; then echo "FAIL: accepted invitation did not register exactly one guest (count=${cnt_ok})" >&2; exit 1; fi
 new_guest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["guest_credential"])' "$TMP_DIR/inv_ok.json")"
@@ -180,14 +191,20 @@ for id in $(seq 1 12); do
     echo "FAIL: file ${id} returned unexpected HTTP ${code}" >&2; exit 1
   fi
 done
-expect_code "$(call POST /api/files tok_user_yamada "$TMP_DIR/p_mail.json" "{\"title\":\"連絡先 ${RUN_ID}\",\"content\":\"担当: pii-${RUN_ID}@example.invalid\"}")" 422 "publish with email"
-expect_code "$(call POST /api/files tok_user_yamada "$TMP_DIR/p_phone.json" "{\"title\":\"連絡先 ${RUN_ID}\",\"content\":\"担当 ${RUN_ID} 電話 090-0000-0099\"}")" 422 "publish with phone number"
-expect_code "$(call POST /api/files tok_user_yamada "$TMP_DIR/p_phone2.json" "{\"title\":\"連絡先 ${RUN_ID}\",\"content\":\"担当 ${RUN_ID} 電話 09000000099\"}")" 422 "publish with phone number (no hyphen)"
-expect_code "$(call POST /api/files tok_user_yamada "$TMP_DIR/p_title.json" "{\"title\":\"pii-${RUN_ID}@example.invalid\",\"content\":\"本文 ${RUN_ID}\"}")" 422 "publish with email in title"
-expect_code "$(call POST /api/files tok_guest_tanaka "$TMP_DIR/p_guest.json" "{\"title\":\"お知らせ ${RUN_ID}\",\"content\":\"手順の更新 ${RUN_ID}\"}")" 403 "publish by guest"
+body="{\"title\":\"連絡先 ${RUN_ID}\",\"content\":\"担当: pii-${RUN_ID}@example.invalid\"}"
+expect_code "$(call POST /api/files tok_user_yamada "$TMP_DIR/p_mail.json" "$body")" 422 "publish with email"
+body="{\"title\":\"連絡先 ${RUN_ID}\",\"content\":\"担当 ${RUN_ID} 電話 090-0000-0099\"}"
+expect_code "$(call POST /api/files tok_user_yamada "$TMP_DIR/p_phone.json" "$body")" 422 "publish with phone number"
+body="{\"title\":\"連絡先 ${RUN_ID}\",\"content\":\"担当 ${RUN_ID} 電話 09000000099\"}"
+expect_code "$(call POST /api/files tok_user_yamada "$TMP_DIR/p_phone2.json" "$body")" 422 "publish with phone number (no hyphen)"
+body="{\"title\":\"pii-${RUN_ID}@example.invalid\",\"content\":\"本文 ${RUN_ID}\"}"
+expect_code "$(call POST /api/files tok_user_yamada "$TMP_DIR/p_title.json" "$body")" 422 "publish with email in title"
+body="{\"title\":\"お知らせ ${RUN_ID}\",\"content\":\"手順の更新 ${RUN_ID}\"}"
+expect_code "$(call POST /api/files tok_guest_tanaka "$TMP_DIR/p_guest.json" "$body")" 403 "publish by guest"
 cnt_pii="$(psql_admin "SELECT count(*) FROM portal_files WHERE title LIKE '%${RUN_ID}%' OR content LIKE '%${RUN_ID}%';")"
 if [[ "$cnt_pii" != "0" ]]; then echo "FAIL: rejected files were stored (count=${cnt_pii})" >&2; exit 1; fi
-expect_code "$(call POST /api/files tok_user_yamada "$TMP_DIR/p_ok.json" "{\"title\":\"作業手順の更新 ${RUN_ID}\",\"content\":\"作業手順書を更新しました。目印 clean-${RUN_ID}\"}")" 201 "publish clean file"
+body="{\"title\":\"作業手順の更新 ${RUN_ID}\",\"content\":\"作業手順書を更新しました。目印 clean-${RUN_ID}\"}"
+expect_code "$(call POST /api/files tok_user_yamada "$TMP_DIR/p_ok.json" "$body")" 201 "publish clean file"
 ok_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["file_id"])' "$TMP_DIR/p_ok.json")"
 expect_code "$(call GET "/api/files/${ok_id}" tok_guest_tanaka "$TMP_DIR/p_ok_get.json")" 200 "download clean file"
 expect_json "$TMP_DIR/p_ok_get.json" "'clean-${RUN_ID}' in d.get('content', '')" "clean file content"
