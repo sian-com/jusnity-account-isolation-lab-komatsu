@@ -26,8 +26,9 @@ services:
         condition: service_healthy
     expose:
       - "8000"
+    # api は内部ネットワークだけに接続し、インターネットへ出られないようにする（外向き通信の遮断）
     networks:
-      - frontend
+      - appnet
       - backend
 
   gateway:
@@ -38,10 +39,14 @@ services:
       - api
     ports:
       - "127.0.0.1:${LAB_PORT:-21080}:8080"
+    # ホストへのポート公開用の frontend と、api へ中継する内部ネットワーク appnet の両方に接続する
     networks:
       - frontend
+      - appnet
 
 networks:
   frontend:
+  appnet:
+    internal: true
   backend:
     internal: true

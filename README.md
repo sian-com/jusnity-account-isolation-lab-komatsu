@@ -26,8 +26,9 @@
 [ブラウザ / curl]
    │ 127.0.0.1:${LAB_PORT:-21080} だけに公開
    ▼
-[gateway: nginx:1.27-alpine] ──(frontend)──▶ [api: FastAPI（架空の協業ポータル）] ──(backend, internal)──▶ [db: PostgreSQL 16]
+[gateway: nginx:1.27-alpine] ──(appnet, internal)──▶ [api: FastAPI（架空の協業ポータル）] ──(backend, internal)──▶ [db: PostgreSQL 16]
    登録ユーザー：架空運営会社・架空販売代理店A/B の User と、招待された架空協力会社C の Guest
+   ※ gateway だけがポート公開用の frontend にも接続する。api と db は internal のネットワークだけに接続し、インターネットへ出られない
 
    層1 /api/directory            : 一覧の公開範囲設定が 'all_members'（未設定時も公開扱い）→ Guest も全員の氏名・メール・種別・アクセス日時を取得
    層2 /api/invitations          : 招待の前に一覧が非公開か確かめる手順がない → 公開のまま招待が通る
